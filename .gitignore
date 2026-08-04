@@ -1,0 +1,10 @@
+env_isaaclab/
+env_lerobot/
+IsaacLab/
+artifacts/
+data/
+outputs/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/

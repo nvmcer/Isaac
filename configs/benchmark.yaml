@@ -1,0 +1,14 @@
+seeds_per_split: 50
+max_steps: 600
+stable_frames: 30
+splits:
+  - in_distribution
+  - unseen_position
+  - unseen_language
+  - shuffled_language_control
+  - lighting
+  - camera_perturbation
+  - distractors
+  - unseen_color_combination
+policies: [scripted, act, smolvla]
+metrics: [grasp_success, place_success, task_success, timeout, duration_s, inference_latency_ms, peak_vram_mb, action_roughness]
