@@ -48,6 +48,9 @@ class DatasetManager:
         anomalies = 0
         for path in sorted(self.success_dir.glob("*.npz")):
             episode = Episode.load(path)
+            if not episode.metadata.get("success"):
+                anomalies += 1
+                continue
             report = validate_episode(episode)
             anomalies += len(report.errors)
             tasks[str(episode.metadata["task_id"])] += 1

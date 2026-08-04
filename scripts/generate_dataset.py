@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from vla_sim.generation import DatasetManager
 from vla_sim.language import supported_instructions
+from vla_sim.splits import make_splits
 
 
 def main() -> int:
@@ -25,6 +26,27 @@ def main() -> int:
     args = parser.parse_args()
     manager = DatasetManager(args.output)
     for task_id, paraphrases in supported_instructions().items():
+        split = make_splits(
+            range(args.episodes_per_task),
+            paraphrases,
+            held_out_language=paraphrases[-1],
+        )
+        split_path = args.output / f"{task_id}-splits.json"
+        split_path.parent.mkdir(parents=True, exist_ok=True)
+        split_path.write_text(
+            json.dumps(
+                {
+                    "train_seeds": split.train_seeds,
+                    "validation_seeds": split.validation_seeds,
+                    "test_seeds": split.test_seeds,
+                    "train_instructions": split.train_instructions,
+                    "test_instructions": split.test_instructions,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         pending = [
             seed
             for seed in range(args.episodes_per_task)
@@ -32,28 +54,45 @@ def main() -> int:
         ]
         if not pending:
             continue
-        result_file = args.output / f"{task_id}-generation.json"
-        command = [
-            str(args.python),
-            str(ROOT / "sim_examples" / "minimal_franka_pick_place.py"),
-            "--headless",
-            "--instruction",
-            paraphrases[0],
-            "--seeds",
-            ",".join(map(str, pending)),
-            "--record-dir",
-            str(manager.success_dir),
-            "--result-file",
-            str(result_file),
-        ]
-        subprocess.run(command, check=False)
-        if not result_file.exists():
-            raise RuntimeError(f"Simulator did not write {result_file}")
-        for result in json.loads(result_file.read_text(encoding="utf-8"))["results"]:
-            if not result["success"]:
-                manager.log_failure(
-                    task_id, result["seed"], "physical_success_condition_failed"
-                )
+        groups: dict[str, list[int]] = {}
+        for seed in pending:
+            wording = (
+                paraphrases[-1]
+                if seed in split.test_seeds
+                else split.train_instructions[seed % len(split.train_instructions)]
+            )
+            groups.setdefault(wording, []).append(seed)
+        attempts = args.output / "attempts"
+        for group_index, (wording, seeds) in enumerate(groups.items()):
+            result_file = args.output / f"{task_id}-generation-{group_index}.json"
+            command = [
+                str(args.python),
+                str(ROOT / "sim_examples" / "minimal_franka_pick_place.py"),
+                "--headless",
+                "--instruction",
+                wording,
+                "--seeds",
+                ",".join(map(str, seeds)),
+                "--record-dir",
+                str(attempts),
+                "--result-file",
+                str(result_file),
+            ]
+            subprocess.run(command, check=True)
+            if not result_file.exists():
+                raise RuntimeError(f"Simulator did not write {result_file}")
+            for result in json.loads(result_file.read_text(encoding="utf-8"))[
+                "results"
+            ]:
+                reservation = manager.reserve(task_id, result["seed"])
+                attempt = attempts / f"{reservation.episode_id}.npz"
+                if result["success"]:
+                    manager.success_dir.mkdir(parents=True, exist_ok=True)
+                    attempt.replace(reservation.path)
+                else:
+                    manager.log_failure(
+                        task_id, result["seed"], "physical_success_condition_failed"
+                    )
     print(json.dumps(manager.quality_report(), indent=2))
     return 0
 

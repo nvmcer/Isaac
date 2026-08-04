@@ -14,14 +14,18 @@ class StablePlacement:
     maximum_speed: float = 0.03
     _count: int = 0
 
-    def update(
-        self, position: tuple[float, float, float], velocity: tuple[float, float, float]
-    ) -> bool:
-        inside = (
+    def contains(self, position: tuple[float, float, float]) -> bool:
+        """Return whether the object is geometrically inside the target box."""
+        return (
             abs(position[0] - self.box_center[0]) <= self.inner_size[0] / 2
             and abs(position[1] - self.box_center[1]) <= self.inner_size[1] / 2
             and 0.02 <= position[2] <= self.maximum_height
         )
+
+    def update(
+        self, position: tuple[float, float, float], velocity: tuple[float, float, float]
+    ) -> bool:
+        inside = self.contains(position)
         stable = (
             sum(component * component for component in velocity) ** 0.5
             <= self.maximum_speed

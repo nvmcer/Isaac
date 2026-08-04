@@ -55,25 +55,25 @@ Generation is seed-addressed and resumable: valid existing IDs are skipped, only
 Create a separate Python 3.12 environment from `environments/lerobot.txt`; do not install LeRobot into the Isaac Sim environment. The supplied configs use small batches and gradient accumulation for a 12 GB RTX 4070 Ti, and SmolVLA freezes its vision encoder.
 
 ```powershell
-.\env_lerobot\Scripts\python.exe .\scripts\train_policy.py act --dataset-repo-id local/vla_multitask --output .\outputs\act
-.\env_lerobot\Scripts\python.exe .\scripts\train_policy.py smolvla --dataset-repo-id local/vla_multitask --output .\outputs\smolvla
+.\env_lerobot\Scripts\python.exe .\scripts\train_policy.py act --dataset-repo-id local/vla_multitask --dataset-root .\data\lerobot_v3 --output .\outputs\act
+.\env_lerobot\Scripts\python.exe .\scripts\train_policy.py smolvla --dataset-repo-id local/vla_multitask --dataset-root .\data\lerobot_v3 --output .\outputs\smolvla
 ```
 
-Policy inputs are restricted to fixed-camera RGB, deployable robot state, and (SmolVLA only) language. Object pose, segmentation, and scripted phase are explicitly excluded. `vla_sim.policies.TorchPolicy` loads exported checkpoints and applies translation, rotation, and gripper safety constraints before control.
+Policy inputs are restricted to fixed-camera RGB, deployable robot state, and (SmolVLA only) language. Object pose, segmentation, and scripted phase are explicitly excluded. The deployment adapter accepts either TorchScript or a native LeRobot checkpoint directory and applies translation, rotation, and gripper safety constraints before control.
 
-Run a fully automatic closed-loop deployment after exporting the trained policy to TorchScript:
+Run a fully automatic closed-loop deployment directly from a native training checkpoint (the policy worker remains in the isolated LeRobot environment):
 
 ```powershell
-.\env_isaaclab\Scripts\python.exe .\sim_examples\minimal_franka_pick_place.py --headless --instruction '抓起红色方块，放入蓝色盒子里' --policy-checkpoint .\outputs\act\policy.ts
+.\env_isaaclab\Scripts\python.exe .\sim_examples\minimal_franka_pick_place.py --headless --instruction '抓起红色方块，放入蓝色盒子里' --policy-checkpoint .\outputs\act\checkpoints\last\pretrained_model --policy-python .\env_lerobot\Scripts\python.exe
 ```
 
 ## 7. Generalization benchmark
 
-`configs/benchmark.yaml` fixes 50 episodes per split, 600 steps, the common physical criterion, seven distribution shifts, three policies, and all required metrics. Convert run files to machine-readable JSON plus a Markdown scorecard:
+`configs/benchmark.yaml` fixes 50 episodes per split, 600 steps, the common physical criterion, seven distribution shifts, three policies, and all required metrics. Run the complete configured matrix and produce machine-readable JSON plus a Markdown scorecard:
 
 ```powershell
 $env:PYTHONPATH='src'
-.\env_isaaclab\Scripts\python.exe .\scripts\summarize_benchmark.py .\artifacts\benchmark-100.json --policy scripted --split in_distribution --output .\artifacts\benchmark-report
+.\env_isaaclab\Scripts\python.exe .\scripts\run_benchmark.py --output .\artifacts\benchmark-report --act-checkpoint .\outputs\act\checkpoints\last\pretrained_model --smolvla-checkpoint .\outputs\smolvla\checkpoints\last\pretrained_model
 ```
 
 For learned policies, retain the checkpoint ID, data version, code commit, latency/VRAM measurements, and representative success/failure videos alongside each run. Compare correct-language and shuffled-language SmolVLA runs; the target gap is at least 20 percentage points.

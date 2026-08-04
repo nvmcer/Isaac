@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from vla_sim.dataset import Episode, EpisodeRecorder
 from vla_sim.language import LanguageError, parse_instruction
-from vla_sim.policies import TorchPolicy
+from vla_sim.policies import load_policy
 from vla_sim.randomization import SceneRandomizer
 from vla_sim.success import StablePlacement
 
@@ -23,6 +23,10 @@ from vla_sim.success import StablePlacement
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--instruction", default="抓起红色方块，放入蓝色盒子里")
+    parser.add_argument(
+        "--policy-instruction",
+        help="instruction presented to the learned policy; defaults to scene instruction",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--seeds", help="comma-separated seeds; overrides --seed")
     parser.add_argument(
@@ -37,11 +41,21 @@ def parse_args() -> argparse.Namespace:
         help="TorchScript ACT or SmolVLA deployment checkpoint",
     )
     parser.add_argument(
+        "--policy-python",
+        type=Path,
+        help="env_lerobot Python, required for a native checkpoint directory",
+    )
+    parser.add_argument(
         "--result-file", type=Path, default=ROOT / "artifacts" / "last-run.json"
     )
     parser.add_argument("--max-steps", type=int, default=600)
     parser.add_argument("--stable-frames", type=int, default=30)
     parser.add_argument("--distractors", type=int, default=0)
+    parser.add_argument(
+        "--variation-profile",
+        choices=("training", "unseen_position", "lighting", "camera_perturbation"),
+        default="training",
+    )
     return parser.parse_args()
 
 
@@ -109,6 +123,38 @@ def apply_rotation_delta(
     )
 
 
+def quaternion_delta_to_rotation_vector(
+    previous: np.ndarray, current: np.ndarray
+) -> np.ndarray:
+    """Encode the shortest wxyz quaternion delta as a rotation vector."""
+    w1, x1, y1, z1 = current
+    w2, x2, y2, z2 = previous * np.asarray([1.0, -1.0, -1.0, -1.0])
+    delta = np.asarray(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        dtype=np.float64,
+    )
+    delta /= np.linalg.norm(delta)
+    if delta[0] < 0:
+        delta *= -1
+    sine = float(np.linalg.norm(delta[1:]))
+    if sine < 1e-8:
+        return np.zeros(3, dtype=np.float32)
+    angle = 2 * np.arctan2(sine, float(delta[0]))
+    return np.asarray(delta[1:] / sine * angle, dtype=np.float32)
+
+
+def apply_gripper_action(robot: object, command: float) -> None:
+    if command > 0:
+        robot.open_gripper()
+    else:
+        robot.close_gripper()
+
+
 def add_static_box(
     path: str, center: tuple[float, float], color: tuple[float, float, float]
 ) -> None:
@@ -144,7 +190,7 @@ def set_color(path: str, color: tuple[float, float, float]) -> None:
 
 
 def run_episode(seed: int) -> dict[str, object]:
-    layout = SceneRandomizer().sample(seed, args.distractors)
+    layout = SceneRandomizer().sample(seed, args.distractors, args.variation_profile)
     stage_utils.create_new_stage()
     cube_positions = {
         "red_cube": (*layout.cube_xy, 0.026),
@@ -215,12 +261,15 @@ def run_episode(seed: int) -> dict[str, object]:
         )
     success = False
     grasped = False
+    placed = False
     maximum_cube_height = 0.0
     inference_latencies: list[float] = []
     policy_actions: list[np.ndarray] = []
-    policy = TorchPolicy(args.policy_checkpoint) if args.policy_checkpoint else None
-    if policy is not None:
-        policy.torch.cuda.reset_peak_memory_stats()
+    policy = (
+        load_policy(args.policy_checkpoint, args.policy_python)
+        if args.policy_checkpoint
+        else None
+    )
     episode_started = time.perf_counter()
     phase_names = (
         "approach",
@@ -233,6 +282,9 @@ def run_episode(seed: int) -> dict[str, object]:
     )
     previous_phase = -1
     previous_eef = None
+    previous_eef_orientation = None
+    replay_target_position = None
+    replay_target_orientation = None
     for step in range(args.max_steps):
         if controller._event != previous_phase and controller._event < len(phase_names):
             previous_phase = controller._event
@@ -250,7 +302,9 @@ def run_episode(seed: int) -> dict[str, object]:
                     controller.robot.get_current_state()
                 )
                 started = time.perf_counter()
-                action = policy.predict(rgb, joints[0], task.instruction)
+                action = policy.predict(
+                    rgb, joints[0], args.policy_instruction or task.instruction
+                )
                 policy_actions.append(action)
                 inference_latencies.append((time.perf_counter() - started) * 1000)
                 target_orientation = apply_rotation_delta(
@@ -259,39 +313,57 @@ def run_episode(seed: int) -> dict[str, object]:
                 controller.robot.set_end_effector_pose(
                     eef_position[0] + action[:3], target_orientation
                 )
-                controller.robot.open_gripper() if action[
-                    6
-                ] > 0 else controller.robot.close_gripper()
+                apply_gripper_action(controller.robot, float(action[6]))
         elif replay_episode is not None:
             action_index = step // 3
             if action_index < len(replay_episode.actions) and step % 3 == 0:
                 action = replay_episode.actions[action_index]
-                controller.robot.open_gripper() if action[
-                    6
-                ] > 0 else controller.robot.close_gripper()
-            # Recreate the recorded expert's deterministic IK realization while the
-            # episode actions provide timing and gripper commands.
-            if action_index < len(replay_episode.actions) and not controller.is_done():
-                controller.forward()
+                if replay_target_position is None:
+                    _, positions, orientations = controller.robot.get_current_state()
+                    replay_target_position = positions[0].copy()
+                    replay_target_orientation = orientations[0].copy()
+                replay_target_position = replay_target_position + action[:3]
+                replay_target_orientation = apply_rotation_delta(
+                    replay_target_orientation, action[3:6]
+                )
+                controller.robot.set_end_effector_pose(
+                    replay_target_position, replay_target_orientation
+                )
+                apply_gripper_action(controller.robot, float(action[6]))
         elif not controller.is_done():
             controller.forward()
         position = controller.cube.get_world_poses()[0].numpy()[0]
         maximum_cube_height = max(maximum_cube_height, float(position[2]))
         velocity = controller.cube.get_velocities()[0].numpy()[0]
         grasped = grasped or (position[2] > 0.09)
+        placed = placed or detector.contains(tuple(position))
         success = detector.update(tuple(position), tuple(velocity))
         if recorder is not None and step % 3 == 0:
             joints = controller.robot.get_dof_positions().numpy()[0]
-            eef = controller.robot.get_current_state()[1][0]
+            _, eef_positions, eef_orientations = controller.robot.get_current_state()
+            eef = eef_positions[0]
+            eef_orientation = eef_orientations[0]
             delta = (
                 np.zeros(3, dtype=np.float32)
                 if previous_eef is None
                 else np.asarray(eef - previous_eef, dtype=np.float32)
             )
+            rotation_delta = (
+                np.zeros(3, dtype=np.float32)
+                if previous_eef_orientation is None
+                else quaternion_delta_to_rotation_vector(
+                    previous_eef_orientation, eef_orientation
+                )
+            )
             previous_eef = eef.copy()
+            previous_eef_orientation = eef_orientation.copy()
             gripper = 1.0 if controller._event < 2 or controller._event >= 5 else -1.0
             action = np.concatenate(
-                (np.clip(delta, -0.05, 0.05), np.zeros(3, dtype=np.float32), [gripper])
+                (
+                    np.clip(delta, -0.05, 0.05),
+                    np.clip(rotation_delta, -0.25, 0.25),
+                    [gripper],
+                )
             ).astype(np.float32)
             rgba = np.asarray(rgb_annotator.get_data())
             rgb = (
@@ -311,17 +383,17 @@ def run_episode(seed: int) -> dict[str, object]:
         if len(policy_actions) > 1
         else 0.0
     )
-    peak_vram = (
-        float(policy.torch.cuda.max_memory_allocated() / 2**20)
-        if policy is not None
-        else 0.0
-    )
+    peak_vram = policy.peak_vram_mb if policy is not None else 0.0
+    if policy is not None:
+        policy.close()
     return {
         "seed": int(seed),
         "task": task.task_id,
         "parsed": task.to_dict(),
         "grasp_success": bool(grasped),
+        "place_success": bool(placed),
         "success": bool(success),
+        "timeout": bool(not success and step + 1 >= args.max_steps),
         "steps": int(step + 1),
         "duration_s": time.perf_counter() - episode_started,
         "maximum_cube_height": maximum_cube_height,

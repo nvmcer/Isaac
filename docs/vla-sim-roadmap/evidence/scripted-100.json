@@ -1,0 +1,13 @@
+{
+  "recorded_at": "2026-08-04",
+  "isaac_sim": "6.0.0",
+  "policy": "scripted",
+  "task": "pick_red_to_blue",
+  "seeds": "0-99",
+  "episodes": 100,
+  "successes": 100,
+  "success_rate": 1.0,
+  "stable_frames": 30,
+  "maximum_steps": 600,
+  "success_definition": "cube inside target and physically stable for 30 consecutive frames"
+}

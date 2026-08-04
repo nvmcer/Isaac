@@ -4,6 +4,7 @@ import numpy as np
 
 from vla_sim.benchmark import Benchmark, EpisodeMetrics
 from vla_sim.dataset import Episode, EpisodeRecorder, validate_episode
+from vla_sim.generation import DatasetManager
 from vla_sim.randomization import SceneRandomizer
 from vla_sim.safety import ActionSafety
 from vla_sim.splits import make_splits
@@ -16,6 +17,14 @@ def test_seeded_layout_is_reproducible_and_collision_free():
     assert first == randomizer.sample(42)
     assert randomizer.is_valid(first)
     assert first != randomizer.sample(43)
+
+
+def test_generalization_profiles_leave_training_distribution():
+    randomizer = SceneRandomizer()
+    lighting = randomizer.sample(5, profile="lighting")
+    camera = randomizer.sample(5, profile="camera_perturbation")
+    assert lighting.light_intensity < 700 or lighting.light_intensity > 1300
+    assert max(abs(value) for value in camera.camera_offset) > 0.025
 
 
 def test_episode_round_trip_and_integrity(tmp_path: Path):
@@ -76,3 +85,13 @@ def test_dataset_splits_do_not_leak_seeds_or_held_out_language():
     assert set(splits.train_seeds).isdisjoint(splits.validation_seeds)
     assert set(splits.train_seeds).isdisjoint(splits.test_seeds)
     assert splits.test_instructions == ("held-out wording",)
+
+
+def test_quality_report_does_not_count_failed_episode_as_success(tmp_path: Path):
+    manager = DatasetManager(tmp_path)
+    recorder = EpisodeRecorder(manager.success_dir, "failed", "task", 1)
+    recorder.append(np.zeros((2, 2, 3), dtype=np.uint8), np.zeros(9), np.zeros(7), 0.0)
+    recorder.finish(False, "instruction")
+    report = manager.quality_report()
+    assert report["successful_episodes"] == 0
+    assert report["anomalies"] == 1

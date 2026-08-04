@@ -67,5 +67,32 @@ class Benchmark:
             lines.append(
                 f"| {policy} | {split} | {len(items)} | {_percentage(items, 'grasp_success'):.1f}% | {_percentage(items, 'place_success'):.1f}% | {_percentage(items, 'task_success'):.1f}% | {_percentage(items, 'timeout'):.1f}% | {_mean(items, 'duration_s'):.2f} | {_mean(items, 'inference_latency_ms'):.2f} | {_mean(items, 'peak_vram_mb'):.0f} | {_mean(items, 'action_roughness'):.4f} |"
             )
+        if groups:
+            weakest, weakest_items = min(
+                groups.items(), key=lambda group: _percentage(group[1], "task_success")
+            )
+            recommendations = {
+                "unseen_language": "Add demonstrations using held-out paraphrases and verify tokenizer coverage.",
+                "shuffled_language_control": "Increase language-balanced counterfactual demonstrations.",
+                "unseen_position": "Expand object and target position randomization.",
+                "lighting": "Add stronger illumination augmentation.",
+                "camera_perturbation": "Add camera-pose augmentation or calibration conditioning.",
+                "distractors": "Add cluttered demonstrations and hard-negative objects.",
+                "unseen_color_combination": "Balance all compositional color pairings in training.",
+            }
+            lines += [
+                "",
+                "## Primary failure mode",
+                "",
+                (
+                    f"Lowest task success: **{weakest[0]} / {weakest[1]}** "
+                    f"({_percentage(weakest_items, 'task_success'):.1f}%)."
+                ),
+                "",
+                recommendations.get(
+                    weakest[1],
+                    "Inspect failed trajectories and add targeted demonstrations.",
+                ),
+            ]
         md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return ReportPaths(json_path, md_path)

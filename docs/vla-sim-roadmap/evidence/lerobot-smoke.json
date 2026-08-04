@@ -1,0 +1,9 @@
+{
+  "recorded_at": "2026-08-04",
+  "lerobot": "0.4.3",
+  "episodes": 1,
+  "frames": 82,
+  "action_shape": [7],
+  "rgb_shape": [3, 240, 320],
+  "reload_with_official_lerobot_dataset": true
+}
