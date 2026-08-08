@@ -4,7 +4,41 @@ IsaacLab/
 artifacts/
 data/
 outputs/
+
+# Python caches and build products
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+build/
+dist/
 *.egg-info/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Editors and operating-system metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Logs, temporary files, and local notebooks
+*.log
+*.tmp
+*.swp
+.ipynb_checkpoints/
+
+# Model checkpoints and experiment tracking
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+wandb/
+runs/

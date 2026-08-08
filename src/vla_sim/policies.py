@@ -51,6 +51,10 @@ class TorchPolicy:
             return 0.0
         return float(self.torch.cuda.max_memory_allocated() / 2**20)
 
+    def reset(self) -> None:
+        if callable(getattr(self.model, "reset", None)):
+            self.model.reset()
+
     def close(self) -> None:
         pass
 
@@ -58,10 +62,24 @@ class TorchPolicy:
 class NativeLeRobotPolicy:
     """Serve a native LeRobot checkpoint from its isolated Python environment."""
 
-    def __init__(self, checkpoint: Path | str, python: Path | str):
+    def __init__(
+        self,
+        checkpoint: Path | str,
+        python: Path | str,
+        action_steps: int | None = None,
+        temporal_ensemble_coeff: float | None = None,
+        action_representation: str = "eef_delta",
+    ):
         worker = Path(__file__).resolve().parents[2] / "scripts/policy_worker.py"
+        worker_command = [str(python), str(worker), str(checkpoint)]
+        if action_steps is not None:
+            worker_command.append(str(action_steps))
+        if temporal_ensemble_coeff is not None:
+            if action_steps is None:
+                worker_command.append("1")
+            worker_command.append(str(temporal_ensemble_coeff))
         self.process = subprocess.Popen(
-            [str(python), str(worker), str(checkpoint)],
+            worker_command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
@@ -69,6 +87,7 @@ class NativeLeRobotPolicy:
             encoding="utf-8",
         )
         self.safety = ActionSafety()
+        self.action_representation = action_representation
         self._peak_vram_mb = 0.0
 
     def predict(
@@ -93,11 +112,21 @@ class NativeLeRobotPolicy:
         if "error" in response:
             raise RuntimeError(response["error"])
         self._peak_vram_mb = float(response.get("peak_vram_mb", 0.0))
-        return self.safety.apply(np.asarray(response["action"], dtype=np.float32))
+        action = np.asarray(response["action"], dtype=np.float32)
+        return self.safety.apply(action) if self.action_representation == "eef_delta" else action
 
     @property
     def peak_vram_mb(self) -> float:
         return self._peak_vram_mb
+
+    def reset(self) -> None:
+        if self.process.stdin is None or self.process.stdout is None:
+            raise RuntimeError("LeRobot policy worker has no communication channel")
+        self.process.stdin.write(json.dumps({"command": "reset"}) + "\n")
+        self.process.stdin.flush()
+        response = json.loads(self.process.stdout.readline())
+        if "error" in response:
+            raise RuntimeError(response["error"])
 
     def close(self) -> None:
         if self.process.stdin:
@@ -110,11 +139,21 @@ class NativeLeRobotPolicy:
 
 
 def load_policy(
-    checkpoint: Path | str, native_python: Path | str | None = None
+    checkpoint: Path | str,
+    native_python: Path | str | None = None,
+    action_steps: int | None = None,
+    temporal_ensemble_coeff: float | None = None,
+    action_representation: str = "eef_delta",
 ) -> TorchPolicy | NativeLeRobotPolicy:
     checkpoint = Path(checkpoint)
     if checkpoint.is_dir():
         if native_python is None:
             raise ValueError("A native LeRobot checkpoint requires --policy-python")
-        return NativeLeRobotPolicy(checkpoint, native_python)
+        return NativeLeRobotPolicy(
+            checkpoint,
+            native_python,
+            action_steps,
+            temporal_ensemble_coeff,
+            action_representation,
+        )
     return TorchPolicy(checkpoint)

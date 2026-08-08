@@ -1,0 +1,10 @@
+seeds_per_split: 50
+max_steps: 600
+stable_frames: 30
+policy_action_steps: 1
+policy_temporal_ensemble_coeff: 0.01
+policy_action_representation: eef_offset
+splits:
+  - unseen_position
+policies: [act]
+metrics: [grasp_success, place_success, task_success, timeout, duration_s, inference_latency_ms, peak_vram_mb, action_roughness]

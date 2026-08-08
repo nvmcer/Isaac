@@ -7,6 +7,12 @@ from pathlib import Path
 import numpy as np
 
 
+def load_episode_metadata(path: Path | str) -> dict[str, object]:
+    """Read episode metadata without decompressing image and state arrays."""
+    with np.load(path, allow_pickle=False) as data:
+        return json.loads(str(data["metadata"].item()))
+
+
 @dataclass(frozen=True)
 class IntegrityReport:
     ok: bool
@@ -32,6 +38,40 @@ class Episode:
                 data["timestamps"],
                 metadata,
             )
+
+
+def align_transition_actions(episode: Episode) -> Episode:
+    """Pair each observed transition with the observation that preceded it.
+
+    Legacy scripted recordings measured an end-effector delta after simulation
+    advanced and stored it beside the resulting observation.  For behavioral
+    cloning the same delta must instead be paired with the previous observation.
+    """
+    if len(episode.actions) < 2:
+        raise ValueError("episode needs at least two samples for transition alignment")
+    metadata = dict(episode.metadata)
+    metadata.update(
+        action_alignment="observation_t_to_observation_t_plus_1",
+        alignment_source="legacy_post_transition_observation",
+        alignment_dropped_samples={"leading_action": 1, "trailing_observation": 1},
+    )
+    timestamps = np.asarray(episode.timestamps[:-1], dtype=np.float64)
+    if len(timestamps):
+        timestamps = timestamps - timestamps[0]
+    return Episode(
+        rgb=episode.rgb[:-1].copy(),
+        joint_states=episode.joint_states[:-1].copy(),
+        actions=episode.actions[1:].copy(),
+        timestamps=timestamps,
+        metadata=metadata,
+    )
+
+
+def actions_to_eef_offsets(actions: np.ndarray) -> np.ndarray:
+    """Convert incremental EEF actions to offsets from the episode start pose."""
+    converted = np.asarray(actions, dtype=np.float32).copy()
+    converted[:, :6] = np.cumsum(converted[:, :6], axis=0)
+    return converted
 
 
 class EpisodeRecorder:

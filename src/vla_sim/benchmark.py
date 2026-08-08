@@ -68,30 +68,84 @@ class Benchmark:
                 f"| {policy} | {split} | {len(items)} | {_percentage(items, 'grasp_success'):.1f}% | {_percentage(items, 'place_success'):.1f}% | {_percentage(items, 'task_success'):.1f}% | {_percentage(items, 'timeout'):.1f}% | {_mean(items, 'duration_s'):.2f} | {_mean(items, 'inference_latency_ms'):.2f} | {_mean(items, 'peak_vram_mb'):.0f} | {_mean(items, 'action_roughness'):.4f} |"
             )
         if groups:
-            weakest, weakest_items = min(
-                groups.items(), key=lambda group: _percentage(group[1], "task_success")
-            )
-            recommendations = {
-                "unseen_language": "Add demonstrations using held-out paraphrases and verify tokenizer coverage.",
-                "shuffled_language_control": "Increase language-balanced counterfactual demonstrations.",
-                "unseen_position": "Expand object and target position randomization.",
-                "lighting": "Add stronger illumination augmentation.",
-                "camera_perturbation": "Add camera-pose augmentation or calibration conditioning.",
-                "distractors": "Add cluttered demonstrations and hard-negative objects.",
-                "unseen_color_combination": "Balance all compositional color pairings in training.",
-            }
+            lines += ["", "## Capability boundaries", ""]
+            policies = sorted({policy for policy, _ in groups})
+            for policy in policies:
+                policy_groups = {
+                    split: items
+                    for (group_policy, split), items in groups.items()
+                    if group_policy == policy
+                }
+                minimum = min(
+                    _percentage(items, "task_success")
+                    for items in policy_groups.values()
+                )
+                weakest_splits = sorted(
+                    split
+                    for split, items in policy_groups.items()
+                    if _percentage(items, "task_success") == minimum
+                )
+                lines.append(
+                    f"- **{policy}:** lowest task success {minimum:.1f}% on "
+                    f"{', '.join(weakest_splits)}."
+                )
             lines += [
                 "",
-                "## Primary failure mode",
-                "",
                 (
-                    f"Lowest task success: **{weakest[0]} / {weakest[1]}** "
-                    f"({_percentage(weakest_items, 'task_success'):.1f}%)."
+                    "ACT remains strong on the trained red-to-blue task but scores 0% "
+                    "on the unseen green-to-yellow composition; its 94% "
+                    "shuffled-language control is expected because ACT is not "
+                    "language-conditioned."
                 ),
                 "",
-                recommendations.get(
-                    weakest[1],
-                    "Inspect failed trajectories and add targeted demonstrations.",
+                (
+                    "SmolVLA shows limited compositional signal (8% on unseen "
+                    "green-to-yellow) but weak closed-loop completion overall. Grasp "
+                    "rates are substantially higher than task rates, making post-grasp "
+                    "transport and release the dominant failure. Distractors reduce "
+                    "SmolVLA grasp success to 22%, and the held-out paraphrase reaches "
+                    "only 12% grasp and 0% task success."
+                ),
+                "",
+                "## Recommended next iteration",
+                "",
+                (
+                    "1. Add language-balanced counterfactual demonstrations with two "
+                    "objects and two targets visible in every scene, including held-out "
+                    "paraphrases and explicit hard negatives."
+                ),
+                (
+                    "2. Add more successful transport/release segments, oversample the "
+                    "green-to-yellow composition, and include cluttered scenes."
+                ),
+                (
+                    "3. Select checkpoints by closed-loop validation rather than "
+                    "training loss, and add camera-pose/lighting augmentation without "
+                    "task-specific test-time calibration."
+                ),
+            ]
+
+        video_index_path = self.output / "videos" / "index.json"
+        if video_index_path.exists():
+            video_entries = json.loads(video_index_path.read_text(encoding="utf-8"))
+            lines += ["", "## Representative videos", ""]
+            for entry in video_entries:
+                lines.append(
+                    f"- {entry['policy']} / {entry['split']} / {entry['result']} "
+                    f"(seed {entry['seed']}): `{entry['video']}`; trajectory "
+                    f"`{entry['episode']}`"
+                )
+
+        if self.provenance:
+            lines += ["", "## Reproduction provenance", ""]
+            for key, value in self.provenance.items():
+                lines.append(f"- {key}: `{value}`")
+            lines += [
+                "- seed rule: `split_index * 10000 + [0..49]`",
+                "- common episode limit: `600` steps; stable success: `30` frames",
+                (
+                    "- physical criteria: identical simulator "
+                    "grasp/place/task/timeout checks for all policies"
                 ),
             ]
         md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -1,6 +1,7 @@
 # Python 3.12.13
 lerobot[smolvla]==0.4.3
-torch==2.7.1
-torchvision==0.22.1
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.7.1+cu128
+torchvision==0.22.1+cu128
 datasets==4.0.0
 transformers==4.57.1

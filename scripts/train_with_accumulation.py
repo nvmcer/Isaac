@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -66,6 +68,7 @@ def accumulation_update(steps: int):
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--accumulation-steps", type=int, required=True)
+    parser.add_argument("--run-report", type=Path, required=True)
     parser.add_argument("training_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.accumulation_steps < 1:
@@ -73,11 +76,30 @@ def main() -> int:
     training_args = args.training_args
     if training_args[:1] == ["--"]:
         training_args = training_args[1:]
-    from lerobot.scripts import lerobot_train
+    started = time.perf_counter()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    status = "failed"
+    try:
+        from lerobot.scripts import lerobot_train
 
-    lerobot_train.update_policy = accumulation_update(args.accumulation_steps)
-    sys.argv = ["lerobot-train", *training_args]
-    lerobot_train.main()
+        lerobot_train.update_policy = accumulation_update(args.accumulation_steps)
+        sys.argv = ["lerobot-train", *training_args]
+        lerobot_train.main()
+        status = "complete"
+    finally:
+        report = {
+            "status": status,
+            "duration_s": time.perf_counter() - started,
+            "peak_vram_mb": (
+                float(torch.cuda.max_memory_allocated() / 2**20)
+                if torch.cuda.is_available()
+                else 0.0
+            ),
+            "micro_batch_accumulation_steps": args.accumulation_steps,
+        }
+        args.run_report.parent.mkdir(parents=True, exist_ok=True)
+        args.run_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return 0
 
 

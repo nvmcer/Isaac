@@ -1,6 +1,7 @@
 seeds_per_split: 50
 max_steps: 600
 stable_frames: 30
+policy_action_steps: 50
 splits:
   - in_distribution
   - unseen_position

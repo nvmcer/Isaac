@@ -2,9 +2,54 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
-from vla_sim.dataset import Episode, validate_episode
+from vla_sim.dataset import (
+    Episode,
+    actions_to_eef_offsets,
+    load_episode_metadata,
+    validate_episode,
+)
+
+
+def select_partition(
+    paths: list[Path],
+    manifest_root: Path | None,
+    partition: str,
+    include_tasks: set[str] | None = None,
+    exclude_tasks: set[str] | None = None,
+) -> list[Path]:
+    if partition != "all" and manifest_root is None:
+        raise ValueError("--manifest-root is required when --partition is not all")
+    seed_key = (
+        {
+            "train": "train_seeds",
+            "validation": "validation_seeds",
+            "unseen_position": "unseen_position_seeds",
+            "unseen_language": "unseen_language_seeds",
+        }.get(partition)
+    )
+    manifests: dict[str, set[int]] = {}
+    selected: list[Path] = []
+    for path in paths:
+        metadata = load_episode_metadata(path)
+        task_id = str(metadata["task_id"])
+        if include_tasks and task_id not in include_tasks:
+            continue
+        if exclude_tasks and task_id in exclude_tasks:
+            continue
+        if seed_key is None:
+            selected.append(path)
+            continue
+        if task_id not in manifests:
+            manifest = json.loads(
+                (manifest_root / f"{task_id}-splits.json").read_text(encoding="utf-8")
+            )
+            manifests[task_id] = {int(seed) for seed in manifest[seed_key]}
+        if int(metadata["seed"]) in manifests[task_id]:
+            selected.append(path)
+    return selected
 
 
 def main() -> int:
@@ -14,10 +59,29 @@ def main() -> int:
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--repo-id", default="local/vla_multitask")
+    parser.add_argument(
+        "--partition",
+        choices=("all", "train", "validation", "unseen_position", "unseen_language"),
+        default="all",
+    )
+    parser.add_argument("--manifest-root", type=Path)
+    parser.add_argument("--include-task", action="append", default=[])
+    parser.add_argument("--exclude-task", action="append", default=[])
+    parser.add_argument(
+        "--action-representation",
+        choices=("eef_delta", "eef_offset"),
+        default="eef_delta",
+    )
     args = parser.parse_args()
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-    paths = sorted(args.source.glob("*.npz"))
+    paths = select_partition(
+        sorted(args.source.glob("*.npz")),
+        args.manifest_root,
+        args.partition,
+        set(args.include_task) or None,
+        set(args.exclude_task) or None,
+    )
     if not paths:
         raise SystemExit(f"No episodes found in {args.source}")
     first = Episode.load(paths[0])
@@ -48,13 +112,22 @@ def main() -> int:
         use_videos=True,
         vcodec="h264",
     )
+    tasks: Counter[str] = Counter()
+    instructions: Counter[str] = Counter()
     for path in paths:
         episode = Episode.load(path)
         report = validate_episode(episode)
         if not report.ok or not episode.metadata.get("success"):
             continue
+        tasks[str(episode.metadata["task_id"])] += 1
+        instructions[str(episode.metadata["instruction"])] += 1
+        actions = (
+            actions_to_eef_offsets(episode.actions)
+            if args.action_representation == "eef_offset"
+            else episode.actions
+        )
         for rgb, state, action in zip(
-            episode.rgb, episode.joint_states, episode.actions, strict=True
+            episode.rgb, episode.joint_states, actions, strict=True
         ):
             dataset.add_frame(
                 {
@@ -72,6 +145,12 @@ def main() -> int:
         "frames": loaded.num_frames,
         "features": sorted(loaded.features),
         "first_action_shape": list(loaded[0]["action"].shape),
+        "partition": args.partition,
+        "task_distribution": dict(tasks),
+        "instruction_distribution": dict(instructions),
+        "source": str(args.source),
+        "repo_id": args.repo_id,
+        "action_representation": args.action_representation,
     }
     (args.output / "integrity-check.json").write_text(
         json.dumps(check, indent=2), encoding="utf-8"

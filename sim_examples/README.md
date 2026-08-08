@@ -10,6 +10,10 @@ This standalone project runs directly on Isaac Sim 6.0 and never imports Isaac L
 .\env_isaaclab\Scripts\python.exe .\sim_examples\minimal_franka_pick_place.py --headless --benchmark-100
 ```
 
+Add `--keep-open` to a graphical run to leave the final scene open until the
+Isaac Sim window is closed manually. Multiple tested layouts can be watched in
+one session with `--seeds 0,2,50 --keep-open`.
+
 The scene contains the official NVIDIA Franka Panda, red and green dynamic cubes, blue and yellow open-top boxes, a ground plane, dome light, and fixed 320×240 RGB camera. A seed changes reachable cube/box positions. The seven logged phases are approach, descend, grasp, lift, transport, release, and retreat.
 
 Success is not inferred from finishing the script. The selected cube must be inside the selected box, below 11 cm, moving below 3 cm/s, for 30 consecutive physics frames. Results are written to `artifacts/last-run.json`; the fixed benchmark uses seeds 0–99 and must reach at least 95%.

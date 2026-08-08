@@ -17,7 +17,9 @@ from vla_sim.dataset import Episode, EpisodeRecorder
 from vla_sim.language import LanguageError, parse_instruction
 from vla_sim.policies import load_policy
 from vla_sim.randomization import SceneRandomizer
+from vla_sim.safety import ActionSafety
 from vla_sim.success import StablePlacement
+from vla_sim.vision import load_rgb_calibrator
 
 
 def parse_args() -> argparse.Namespace:
@@ -33,6 +35,11 @@ def parse_args() -> argparse.Namespace:
         "--benchmark-100", action="store_true", help="run the fixed seeds 0..99"
     )
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument(
+        "--keep-open",
+        action="store_true",
+        help="keep the Isaac Sim window open after all episodes finish",
+    )
     parser.add_argument("--record-dir", type=Path)
     parser.add_argument("--replay-episode", type=Path)
     parser.add_argument(
@@ -46,7 +53,32 @@ def parse_args() -> argparse.Namespace:
         help="env_lerobot Python, required for a native checkpoint directory",
     )
     parser.add_argument(
+        "--policy-action-steps",
+        type=int,
+        help="override checkpoint n_action_steps for native LeRobot inference",
+    )
+    parser.add_argument(
+        "--policy-temporal-ensemble-coeff",
+        type=float,
+        help="enable ACT overlapping-chunk temporal ensembling (original ACT: 0.01)",
+    )
+    parser.add_argument(
+        "--policy-action-representation",
+        choices=("eef_delta", "eef_offset"),
+        default="eef_delta",
+    )
+    parser.add_argument(
+        "--rgb-task-calibration",
+        type=Path,
+        help="optional demonstration-fitted RGB-only task-space residual calibration",
+    )
+    parser.add_argument(
         "--result-file", type=Path, default=ROOT / "artifacts" / "last-run.json"
+    )
+    parser.add_argument(
+        "--resume-result-file",
+        action="store_true",
+        help="resume a multi-seed run from completed results in --result-file",
     )
     parser.add_argument("--max-steps", type=int, default=600)
     parser.add_argument("--stable-frames", type=int, default=30)
@@ -65,6 +97,11 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 replay_episode = Episode.load(args.replay_episode) if args.replay_episode else None
+replay_action_representation = (
+    str(replay_episode.metadata.get("action_representation", "eef_delta"))
+    if replay_episode is not None
+    else "eef_delta"
+)
 if replay_episode is not None:
     args.instruction = str(replay_episode.metadata["instruction"])
     args.seed = int(replay_episode.metadata["seed"])
@@ -189,7 +226,7 @@ def set_color(path: str, color: tuple[float, float, float]) -> None:
     UsdGeom.Gprim(prim).CreateDisplayColorAttr([Gf.Vec3f(*color)])
 
 
-def run_episode(seed: int) -> dict[str, object]:
+def run_episode(seed: int, policy=None) -> dict[str, object]:
     layout = SceneRandomizer().sample(seed, args.distractors, args.variation_profile)
     stage_utils.create_new_stage()
     cube_positions = {
@@ -265,11 +302,14 @@ def run_episode(seed: int) -> dict[str, object]:
     maximum_cube_height = 0.0
     inference_latencies: list[float] = []
     policy_actions: list[np.ndarray] = []
-    policy = (
-        load_policy(args.policy_checkpoint, args.policy_python)
-        if args.policy_checkpoint
+    workspace_safety = ActionSafety()
+    rgb_calibrator = (
+        load_rgb_calibrator(args.rgb_task_calibration)
+        if args.rgb_task_calibration
         else None
     )
+    if policy is not None:
+        policy.reset()
     episode_started = time.perf_counter()
     phase_names = (
         "approach",
@@ -283,9 +323,13 @@ def run_episode(seed: int) -> dict[str, object]:
     previous_phase = -1
     previous_eef = None
     previous_eef_orientation = None
+    pending_scripted_observation = None
     replay_target_position = None
     replay_target_orientation = None
+    policy_origin_position = None
+    policy_origin_orientation = None
     for step in range(args.max_steps):
+        executed_action = None
         if controller._event != previous_phase and controller._event < len(phase_names):
             previous_phase = controller._event
             print(
@@ -305,27 +349,56 @@ def run_episode(seed: int) -> dict[str, object]:
                 action = policy.predict(
                     rgb, joints[0], args.policy_instruction or task.instruction
                 )
+                if rgb_calibrator is not None:
+                    action = rgb_calibrator.apply(action, rgb)
+                if args.policy_action_representation == "eef_offset":
+                    if policy_origin_position is None:
+                        policy_origin_position = eef_position[0].copy()
+                        policy_origin_orientation = eef_orientation[0].copy()
+                    action = workspace_safety.apply_eef_offset(
+                        action, policy_origin_position, eef_position[0]
+                    )
+                else:
+                    action = workspace_safety.apply(action, eef_position[0])
+                executed_action = action
                 policy_actions.append(action)
                 inference_latencies.append((time.perf_counter() - started) * 1000)
                 target_orientation = apply_rotation_delta(
-                    eef_orientation[0], action[3:6]
+                    policy_origin_orientation
+                    if args.policy_action_representation == "eef_offset"
+                    else eef_orientation[0],
+                    action[3:6],
+                )
+                target_position = (
+                    policy_origin_position + action[:3]
+                    if args.policy_action_representation == "eef_offset"
+                    else eef_position[0] + action[:3]
                 )
                 controller.robot.set_end_effector_pose(
-                    eef_position[0] + action[:3], target_orientation
+                    target_position, target_orientation
                 )
                 apply_gripper_action(controller.robot, float(action[6]))
         elif replay_episode is not None:
             action_index = step // 3
             if action_index < len(replay_episode.actions) and step % 3 == 0:
                 action = replay_episode.actions[action_index]
+                executed_action = action
                 if replay_target_position is None:
                     _, positions, orientations = controller.robot.get_current_state()
                     replay_target_position = positions[0].copy()
                     replay_target_orientation = orientations[0].copy()
-                replay_target_position = replay_target_position + action[:3]
-                replay_target_orientation = apply_rotation_delta(
-                    replay_target_orientation, action[3:6]
-                )
+                    replay_origin_position = replay_target_position.copy()
+                    replay_origin_orientation = replay_target_orientation.copy()
+                if replay_action_representation == "eef_offset":
+                    replay_target_position = replay_origin_position + action[:3]
+                    replay_target_orientation = apply_rotation_delta(
+                        replay_origin_orientation, action[3:6]
+                    )
+                else:
+                    replay_target_position = replay_target_position + action[:3]
+                    replay_target_orientation = apply_rotation_delta(
+                        replay_target_orientation, action[3:6]
+                    )
                 controller.robot.set_end_effector_pose(
                     replay_target_position, replay_target_orientation
                 )
@@ -355,23 +428,41 @@ def run_episode(seed: int) -> dict[str, object]:
                     previous_eef_orientation, eef_orientation
                 )
             )
-            previous_eef = eef.copy()
-            previous_eef_orientation = eef_orientation.copy()
-            gripper = 1.0 if controller._event < 2 or controller._event >= 5 else -1.0
-            action = np.concatenate(
-                (
-                    np.clip(delta, -0.05, 0.05),
-                    np.clip(rotation_delta, -0.25, 0.25),
-                    [gripper],
+            if policy is not None or replay_episode is not None:
+                action = (
+                    np.asarray(executed_action, dtype=np.float32)
+                    if executed_action is not None
+                    else np.zeros(7, dtype=np.float32)
                 )
-            ).astype(np.float32)
+            else:
+                gripper = (
+                    1.0 if controller._event < 2 or controller._event >= 5 else -1.0
+                )
+                action = np.concatenate(
+                    (
+                        np.clip(delta, -0.05, 0.05),
+                        np.clip(rotation_delta, -0.25, 0.25),
+                        [gripper],
+                    )
+                ).astype(np.float32)
             rgba = np.asarray(rgb_annotator.get_data())
             rgb = (
                 rgba[..., :3].astype(np.uint8)
                 if rgba.size
                 else np.zeros((240, 320, 3), dtype=np.uint8)
             )
-            recorder.append(rgb, joints, action, step / 60)
+            if policy is not None or replay_episode is not None:
+                recorder.append(rgb, joints, action, step / 60)
+            elif pending_scripted_observation is not None:
+                pending_rgb, pending_joints, pending_timestamp = (
+                    pending_scripted_observation
+                )
+                recorder.append(
+                    pending_rgb, pending_joints, action, pending_timestamp
+                )
+            pending_scripted_observation = (rgb, joints, step / 60)
+            previous_eef = eef.copy()
+            previous_eef_orientation = eef_orientation.copy()
         simulation_app.update()
         if success:
             break
@@ -384,8 +475,6 @@ def run_episode(seed: int) -> dict[str, object]:
         else 0.0
     )
     peak_vram = policy.peak_vram_mb if policy is not None else 0.0
-    if policy is not None:
-        policy.close()
     return {
         "seed": int(seed),
         "task": task.task_id,
@@ -413,28 +502,74 @@ def main() -> None:
         else ([int(v) for v in args.seeds.split(",")] if args.seeds else [args.seed])
     )
     results = []
+    if args.resume_result_file and args.result_file.exists():
+        previous = json.loads(args.result_file.read_text(encoding="utf-8"))
+        results = list(previous.get("results", []))
+    completed_seeds = {int(item["seed"]) for item in results}
+    unexpected_seeds = completed_seeds - set(seeds)
+    if unexpected_seeds:
+        raise ValueError(
+            f"Result file contains seeds outside this run: {sorted(unexpected_seeds)}"
+        )
+    if any(str(item["task"]) != task.task_id for item in results):
+        raise ValueError("Result file contains a different task")
+
+    def write_results() -> None:
+        successes = sum(bool(item["success"]) for item in results)
+        summary = {
+            "episodes": len(results),
+            "successes": successes,
+            "success_rate": successes / len(results) if results else 0.0,
+            "seeds": [int(item["seed"]) for item in results],
+        }
+        args.result_file.parent.mkdir(parents=True, exist_ok=True)
+        args.result_file.write_text(
+            json.dumps(
+                {"summary": summary, "results": results},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    policy = (
+        load_policy(
+            args.policy_checkpoint,
+            args.policy_python,
+            args.policy_action_steps,
+            args.policy_temporal_ensemble_coeff,
+            args.policy_action_representation,
+        )
+        if args.policy_checkpoint
+        else None
+    )
     try:
         for seed in seeds:
-            result = run_episode(seed)
+            if seed in completed_seeds:
+                continue
+            result = run_episode(seed, policy)
             results.append(result)
             print(json.dumps(result))
+            write_results()
     finally:
+        if policy is not None:
+            policy.close()
         app_utils.stop()
-    successes = sum(bool(item["success"]) for item in results)
-    summary = {
-        "episodes": len(results),
-        "successes": successes,
-        "success_rate": successes / len(results),
-        "seeds": seeds,
-    }
-    args.result_file.parent.mkdir(parents=True, exist_ok=True)
-    args.result_file.write_text(
-        json.dumps(
-            {"summary": summary, "results": results}, ensure_ascii=False, indent=2
-        ),
-        encoding="utf-8",
-    )
+    write_results()
+    summary = json.loads(args.result_file.read_text(encoding="utf-8"))["summary"]
     print(json.dumps(summary))
+    if args.keep_open and not args.headless:
+        print(
+            json.dumps(
+                {
+                    "status": "waiting_for_window_close",
+                    "message": "Episodes finished; close the Isaac Sim window to exit.",
+                },
+                ensure_ascii=False,
+            )
+        )
+        while simulation_app.is_running():
+            simulation_app.update()
     simulation_app.close()
 
 

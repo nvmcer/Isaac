@@ -7,6 +7,9 @@ gradient_accumulation_steps: 8
 steps: 100000
 save_every_steps: 10000
 action_chunk_size: 50
+n_action_steps: 1
+temporal_ensemble_coeff: 0.01
+action_representation: eef_offset
 camera_keys: [observation.images.fixed]
 state_key: observation.state
 action_key: action
